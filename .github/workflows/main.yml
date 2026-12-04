@@ -1,0 +1,110 @@
+name: KPSML-X Bot (one file, self-keeping repo)
+
+# THE ONLY FILE IN YOUR BLANK REPO:  .github/workflows/bot.yml
+# It clones upstream itself, runs the bot 4h, keeps your repo alive with a
+# dummy README commit, and never prints or uploads your config anywhere.
+
+on:
+  schedule:
+    # GitHub cron is UTC. Asia/Dhaka = UTC+6.
+    # 12:00 noon daily -> '0 6 * * *'
+    # 12:00 night daily -> '0 18 * * *'
+    # both / every 12 h -> '0 6,18 * * *'
+    - cron: '0 6 * * *'
+  workflow_dispatch:            # "Run workflow" button — use it to test once
+
+concurrency:
+  group: kpsmlx-bot
+  cancel-in-progress: true       # never two bot instances at once
+
+permissions:
+  contents: write                # only needed for the keepalive commit below
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 245         # 4 h bot + build time (GitHub max is 6 h/job)
+
+    steps:
+      - name: Checkout this repo (needed later for keepalive commit)
+        uses: actions/checkout@v4
+
+      - name: Clone upstream KPSML-X
+        run: git clone --depth 1 https://github.com/Tamilupdates/KPSML-X.git kpsmlx
+
+      - name: Create config.env (masked, excluded from image, never printed)
+        env:
+          CONFIG_ENV: ${{ secrets.CONFIG_ENV }}    # preferred: whole config.env as ONE secret
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}      # fallback set, used only if CONFIG_ENV empty
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          TELEGRAM_API: ${{ secrets.TELEGRAM_API }}
+          TELEGRAM_HASH: ${{ secrets.TELEGRAM_HASH }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$CONFIG_ENV" ] && [ -z "$BOT_TOKEN" ]; then
+            echo "::error::No config found. Add a CONFIG_ENV secret (your full config.env), or the individual BOT_TOKEN / OWNER_ID / TELEGRAM_API / TELEGRAM_HASH secrets."
+            exit 1
+          fi
+
+          if [ -n "$CONFIG_ENV" ]; then
+            printf '%s\n' "$CONFIG_ENV" > kpsmlx/config.env
+          else
+            {
+              echo "BOT_TOKEN = ${BOT_TOKEN}"
+              echo "OWNER_ID = ${OWNER_ID}"
+              echo "TELEGRAM_API = ${TELEGRAM_API}"
+              echo "TELEGRAM_HASH = ${TELEGRAM_HASH}"
+              if [ -n "$DATABASE_URL" ]; then echo "DATABASE_URL = ${DATABASE_URL}"; fi
+              echo "PORT = 8080"
+            } > kpsmlx/config.env
+          fi
+
+          if grep -q "REMOVE_THIS_LINE" kpsmlx/config.env; then
+            echo "::error::Your secret still contains _____REMOVE_THIS_LINE_____ — delete that line and re-save the secret."
+            exit 1
+          fi
+
+          # keep config.env OUT of the docker build context so it is never
+          # baked into the image; at runtime it is mount-only
+          printf 'config.env\n' > kpsmlx/.dockerignore
+
+          # register every value as masked -> even if the bot ever dumps its
+          # env, the Actions log shows *** instead
+          grep -vE '^[[:space:]]*(#|$)' kpsmlx/config.env | cut -d= -f2- \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+                  -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//" \
+            | while IFS= read -r v; do
+                if [ "${#v}" -ge 8 ]; then echo "::add-mask::$v"; fi
+              done
+          echo "config.env ready ($(grep -c . kpsmlx/config.env) lines) — values masked, excluded from image build."
+
+      - name: Build image (base has ffmpeg, aria2, qbittorrent, 7z baked in)
+        run: docker build -t kpsmlx kpsmlx
+
+      - name: Run bot for exactly 4 hours
+        run: |
+          docker run -d --name kpsmlx \
+            -v "$PWD/kpsmlx/config.env:/usr/src/app/config.env" \
+            kpsmlx
+          timeout 4h docker logs -f kpsmlx || true
+          docker stop kpsmlx || true
+
+      - name: Cleanup (delete config + container from the runner)
+        if: always()
+        run: |
+          docker rm -f kpsmlx 2>/dev/null || true
+          rm -rf kpsmlx
+
+      - name: Keepalive dummy README commit (defeats 60-day schedule auto-disable)
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "Last bot run: $(date -u '+%Y-%m-%d %H:%M UTC')" > README.md
+          git add README.md
+          if git diff --cached --quiet; then
+            echo "README unchanged, nothing to commit."
+          else
+            git commit -m "keepalive: bot ran $(date -u '+%Y-%m-%d')"
+            git push || echo "::warning::keepalive push failed — check that Settings > Actions > General > Workflow permissions allows read & write."
+          fi
